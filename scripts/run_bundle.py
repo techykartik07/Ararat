@@ -19,6 +19,7 @@ import math
 import os
 import platform
 import posixpath
+import re
 import shlex
 import subprocess
 import sys
@@ -33,7 +34,9 @@ from scripts.northbound_api import ARARAT_ENGINE, get_provenance_neo4j  # noqa: 
 
 METADATA = "ro-crate-metadata.json"
 NODES_QUERY = (
-    "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image"
+    "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, "
+    "n.join_mode AS join_mode, n.json_io AS json_io, n.json_input AS json_input, n.arguments AS arguments, "
+    "n.parameters AS parameters"
 )
 EDGES_QUERY = (
     "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
@@ -100,12 +103,74 @@ def describe_edges(edges):
     }
 
 
+def as_text(value):
+    """A value the way a service receives it on its command line, as in src/infra/parameters.mojo."""
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def fill_in(value, parameters):
+    """The value with every `${name}` replaced. Must do what fill_in in src/infra/parameters.mojo does."""
+    if isinstance(value, dict):
+        return {key: fill_in(item, parameters) for key, item in value.items()}
+    if isinstance(value, list):
+        return [fill_in(item, parameters) for item in value]
+    if not isinstance(value, str):
+        return value
+    pieces = re.split(r"\$\{([^}]*)\}", value)  # The pieces at odd positions are the names.
+    if len(pieces) == 3 and not pieces[0] and not pieces[2]:
+        return parameters[pieces[1]]
+    return "".join(as_text(parameters[piece]) if index % 2 else piece for index, piece in enumerate(pieces))
+
+
+def canonical_json(value):
+    """The same text for equal JSON values. Tells 1 from true and 1.0, which == does not."""
+    return json.dumps(json.loads(json.dumps(value)), sort_keys=True)
+
+
+def stored_settings(node):
+    """What decides how a node in Neo4j runs and what its service reads: field -> comparable value."""
+    return {
+        **{field: str(node.get(field) or "") for field in ("name", "platform", "image")},
+        "join_mode": node.get("join_mode") or "ALL",
+        "json_io": bool(node.get("json_io")),
+        "json_input": canonical_json(json.loads(node.get("json_input") or "null")),
+        "arguments": canonical_json(json.loads(node.get("arguments") or "null")),
+    }
+
+
+def declared_settings(node, parameters, has_parameters):
+    """The same for a node of a workflow file, with the values that the run used for its parameters."""
+    settings = {
+        **{field: str(node.get(field) or "") for field in ("name", "platform", "image")},
+        "join_mode": str(node.get("join_mode") or "ALL").upper(),
+        "json_io": bool(node.get("json_io")),
+    }
+    # Without parameters in the file, `${` in json_input is ordinary text.
+    for field, fill in (("json_input", has_parameters), ("arguments", True)):
+        try:
+            value = fill_in(node.get(field), parameters) if fill else node.get(field)
+            if field == "arguments" and value is not None:
+                value = [as_text(item) for item in value]
+            settings[field] = canonical_json(value)
+        except (KeyError, TypeError, ValueError):
+            settings[field] = None  # The run cannot have used this: a parameter it did not know, or no JSON.
+    return settings
+
+
 def check_definition(definition, nodes, edges, name):
     """The file must describe the nodes that ran. Hyperedges may have been hot-swapped since, which is only noted."""
-    stored, declared = describe_nodes(nodes), describe_nodes(definition["nodes"])
+    stored = {int(node["id"]): node for node in nodes}
+    declared = {int(node["id"]): node for node in definition["nodes"]}
     for node_id in sorted(stored.keys() | declared.keys()):
-        if stored.get(node_id) != declared.get(node_id):
-            raise BundleError(f"{name} is not the workflow in Neo4j: node {node_id} differs.")
+        problem = f"{name} is not the workflow in Neo4j: node {node_id}"
+        if node_id not in stored or node_id not in declared:
+            raise BundleError(f"{problem} is only in {'the file' if node_id in declared else 'Neo4j'}.")
+        ran = stored_settings(stored[node_id])
+        parameters = json.loads(stored[node_id].get("parameters") or "{}")
+        written = declared_settings(declared[node_id], parameters, bool(definition.get("parameters")))
+        changed = [field for field in ran if ran[field] != written[field]]
+        if changed:
+            raise BundleError(f"{problem} differs in {', '.join(changed)}.")
     if describe_edges(definition.get("edges")) != describe_edges(edges):
         return [f"The hyperedges in Neo4j are not those of {name}. They were probably hot-swapped during the run."]
     return []

@@ -763,7 +763,7 @@ Pack a run before you start the next one, because loading a workflow removes the
 | the services | The script of every `platform: local` node and the modules it imports, if they are below the directory you run the command in. Files that a node lists under `reuse` are packed as well. Add other data they read with `--include`. |
 | `outputs/node-<id>-result-<n>.json` | The latest JSON output of each `json_io` node. Neo4j does not keep older ones, so for earlier rounds of a loop the crate has only the digest. |
 
-Containers are named but not packed. Use an image digest instead of a tag in the workflow if others should get the same one. The scripts are read when you pack, so do not change them between the run and that. The software versions are those of the machine you pack on. Look through a bundle before you publish it: it holds the inputs, scripts and outputs as they are.
+Containers are named but not packed. Use an image digest instead of a tag in the workflow if others should get the same one. `pack` refuses a workflow file whose nodes are not those of the run, for example because their `arguments` or `json_input` were edited since. The scripts are read when you pack, so do not change them between the run and that. The software versions are those of the machine you pack on. Look through a bundle before you publish it: it holds the inputs, scripts and outputs as they are.
 
 `verify` finds files that were changed, removed or added, and exits with 1 if there are any. Someone who edits the metadata as well can hide a change, so publish the SHA-256 that `pack` prints along with the bundle.
 

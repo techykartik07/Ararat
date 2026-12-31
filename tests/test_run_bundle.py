@@ -366,8 +366,59 @@ class TestPackedFiles(OfflineTest):
         self.assertEqual(bundles.check_definition(definition, nodes, edges, "w.yaml"), [])
         self.assertIn("hot-swapped", bundles.check_definition(definition, nodes, [], "w.yaml")[0])
         nodes[1]["image"] = "other.py"
-        with self.assertRaisesRegex(bundles.BundleError, "node 1 differs"):
+        with self.assertRaisesRegex(bundles.BundleError, "node 1 differs in image"):
             bundles.check_definition(definition, nodes, edges, "w.yaml")
+        with self.assertRaisesRegex(bundles.BundleError, "node 1 is only in the file"):
+            bundles.check_definition(definition, nodes[:1], edges, "w.yaml")
+
+    def check_sensor(self, stored, parameters=None, **declared):
+        """Checks a file whose sensor has these settings against the sensor that Neo4j holds."""
+        definition = self.definition(**declared)
+        if parameters:
+            definition["parameters"] = parameters
+        nodes = [{**node, "json_input": "", "arguments": "", "parameters": ""} for node in self.definition()["nodes"]]
+        nodes[0].update(stored)
+        edges = [{"id": 1, "sources": [0], "destinations": [1]}]
+        self.assertEqual(bundles.check_definition(definition, nodes, edges, "w.yaml"), [])
+
+    def test_settings_of_a_service_must_be_those_of_the_run(self):
+        stored = {
+            "join_mode": "ANY", "json_io": True, "json_input": '{"seed": 11, "on": true}',
+            "arguments": '["--limit", "0.5", "true"]',
+        }
+        same = {
+            "join_mode": "any", "json_io": True, "json_input": {"on": True, "seed": 11}, "arguments": ["--limit", 0.5, True],
+        }
+        self.check_sensor(stored, **same)
+        for field, value in (
+            ("json_input", {"on": True, "seed": 12}), ("json_input", {"on": 1, "seed": 11}), ("json_input", None),
+            ("arguments", ["--limit", 0.6, True]), ("arguments", None), ("arguments", 5),
+            ("join_mode", "ALL"), ("json_io", False),
+        ):
+            with self.subTest(field=field, value=value):
+                with self.assertRaisesRegex(bundles.BundleError, f"node 0 differs in {field}\\."):
+                    self.check_sensor(stored, **{**same, field: value})
+        with self.assertRaisesRegex(bundles.BundleError, "node 0 differs in json_input, arguments"):
+            self.check_sensor({}, json_input={"seed": 11}, arguments=["--fast"])
+
+    def test_parameters_have_the_values_of_the_run(self):
+        # As stored by a run with --set limit=0.7.
+        stored = {
+            "json_io": True, "json_input": '{"limit": 0.7, "note": "at 0.7, true"}', "arguments": '["--limit=0.7", "true"]',
+            "parameters": '{"fast": true, "limit": 0.7}',
+        }
+        settings = {
+            "json_io": True, "json_input": {"limit": "${limit}", "note": "at ${limit}, ${fast}"},
+            "arguments": ["--limit=${limit}", "${fast}"],
+        }
+        parameters = {"limit": 0.5, "fast": True, "other": 1}
+        self.check_sensor(stored, parameters, **settings)
+        for arguments in (["--limit=${limit}", "${other}"], ["--limit=0.5", "${fast}"]):
+            with self.subTest(arguments), self.assertRaisesRegex(bundles.BundleError, "node 0 differs in arguments"):
+                self.check_sensor(stored, parameters, **{**settings, "arguments": arguments})
+
+    def test_a_dollar_sign_is_text_in_a_file_without_parameters(self):
+        self.check_sensor({"json_io": True, "json_input": '{"path": "${HOME}"}'}, json_io=True, json_input={"path": "${HOME}"})
 
     def test_stored_output_must_match_its_record(self):
         crate = self.crate(ROUND, self.definition())
@@ -388,9 +439,9 @@ class TestLiveRuns(BundleTest):
         self.env = {"NEO4J_URI": URI, "NEO4J_USER": self.user, "NEO4J_PASSWORD": self.password}
         self.enterContext(patch.dict(os.environ, self.env))
 
-    def run_and_pack(self, name, workflow, *options, iterations=6):
+    def run_and_pack(self, name, workflow, *options, iterations=6, settings=()):
         process = subprocess.run(
-            [MOJO, "main.mojo", str(workflow), "--backend", "neo4j", "--iterations", str(iterations)],
+            [MOJO, "main.mojo", str(workflow), "--backend", "neo4j", "--iterations", str(iterations), *settings],
             cwd=ROOT, capture_output=True, text=True, timeout=90,
         )
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
@@ -420,6 +471,20 @@ class TestLiveRuns(BundleTest):
         self.assertIn("First difference: Primary Radar Sensor (node 1, result 1)\n"
                       "   The workflow files set json_input of this node differently.\n", out)
         self.assertNotIn("Also differs on its own", out)
+
+    def test_workflow_file_that_was_edited_after_the_run_is_refused(self):
+        workflow = self.scratch / "threshold.yaml"
+        text = (ROOT / "workflows" / "cloud_threshold_sweep.yaml").read_text(encoding="utf-8")
+        workflow.write_text(text, encoding="utf-8")
+        _, out = self.run_and_pack("first", workflow, iterations=4, settings=("--set", "min_cloud_blue=0.2"))
+        self.assertIn("--set min_cloud_blue=0.2", out)
+        self.assertIn('"${min_cloud_blue}"', text)
+        workflow.write_text(text.replace('"${min_cloud_blue}"', "0.9"), encoding="utf-8")
+        second = self.scratch / "second.zip"
+        code, _, err = self.command("pack", workflow, "--output", second, "--root", ROOT)
+        self.assertEqual(code, 2)
+        self.assertIn("node 1 differs in arguments.", err)
+        self.assertFalse(second.exists())
 
     def test_rounds_of_a_loop_match_and_the_unpacked_bundle_runs_again(self):
         workflow = ROOT / "workflows" / "carbon_aware_eo.yaml"
